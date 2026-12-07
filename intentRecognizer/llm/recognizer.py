@@ -9,13 +9,24 @@ import json
 import re
 from typing import Dict, List, Optional
 from dataclasses import dataclass
-from dotenv import load_dotenv
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 from utils.logger import ConditionalLogger
 from utils.statistics import StatisticsHelper
 
 from ..intent_recognizer import DEFAULT_MIN_CONFIDENCE, IntentRecognizerUtils
+from ..action_planning import (
+    ACTION_CLARIFICATION,
+    ACTION_PENDING,
+    MAX_OUTPUT_TOKENS,
+    PLANNING_TIMEOUT_SECONDS,
+    ActionProposal,
+    PlanningContext,
+    PlanningDeadline,
+    PlanningError,
+    parse_action_response,
+    planning_failure_message,
+)
 from . import templates
 
 DEFAULT_MODEL = "llama3.2:3b-instruct-q4_K_M"
@@ -63,6 +74,8 @@ class LLMResult:
     score_breakdown: Dict = None
     error: bool = False
     mode: str = "classifier"
+    action_proposal: ActionProposal | None = None
+    action_error: str | None = None
 
 
 class LLMRecognizer:
@@ -77,9 +90,10 @@ class LLMRecognizer:
         res_info_file: str = None,
         test_mode: bool = False,
         ollama_base_url: str = "http://localhost:11434",
+        *,
+        client=None,
+        planning_timeout_seconds: float = PLANNING_TIMEOUT_SECONDS,
     ):
-        load_dotenv()
-
         self.model = model
         self.min_confidence = min_confidence
         self.enable_logging = enable_logging
@@ -93,7 +107,14 @@ class LLMRecognizer:
             else:
                 self.res_info = self._load_res_info(res_info_file)
 
-        self._initialize_client()
+        self._planning_deadline = PlanningDeadline(planning_timeout_seconds)
+        if client is None:
+            from dotenv import load_dotenv
+
+            load_dotenv()
+            self._initialize_client()
+        else:
+            self.client = self._planning_client = client
 
         self.stats = StatisticsHelper.init_base_stats(
             successful_queries=0,
@@ -137,6 +158,9 @@ class LLMRecognizer:
                 self.logger.warning(f"Available models: {available_models}")
                 raise ValueError(f"Model '{self.model}' not available.")
 
+            self._planning_client = Client(
+                host=self.ollama_base_url, timeout=self._planning_deadline.seconds
+            )
             is_cloud_model = self.model.endswith('-cloud')
             model_type = "Cloud Model" if is_cloud_model else f"local Ollama model at {self.ollama_base_url}"
             self.logger.info(f"Connected to {model_type}.")
@@ -154,7 +178,9 @@ class LLMRecognizer:
         conversation_history: Optional[List[Dict]] = None,
         recognized_intent: Optional[str] = None,
         original_conf: Optional[float] = None,
-        classifier: bool = False
+        classifier: bool = False,
+        *,
+        planning_context: PlanningContext | None = None,
     ) -> LLMResult:
         """Recognize intent and generate response using LLM
 
@@ -185,26 +211,30 @@ class LLMRecognizer:
         else:
             self.stats["classification_count"] += 1
 
+        if self.test_mode:
+            planning_context = None
+        max_retries = 0 if planning_context is not None else MAX_RETRIES
+
         # Retry logic for transient LLM failures
         last_error = None
-        for attempt in range(MAX_RETRIES + 1):
+        for attempt in range(max_retries + 1):
             try:
                 if attempt > 0:
-                    self.logger.warning(f"Retry attempt {attempt}/{MAX_RETRIES}")
+                    self.logger.warning(f"Retry attempt {attempt}/{max_retries}")
 
                 response = self._call_llm_api(
                     query, valid_intents, conversation_history,
-                    recognized_intent, original_conf, use_response_mode
+                    recognized_intent, original_conf, use_response_mode, planning_context
                 )
                 result = self._process_api_response(
                     response, valid_intents, recognized_intent,
-                    original_conf, use_response_mode
+                    original_conf, use_response_mode, planning_context
                 )
 
                 # Check for empty response
-                if not self.test_mode:
+                if not self.test_mode and planning_context is None:
                     if not result.generated_response or result.generated_response.strip() == "":
-                        if attempt < MAX_RETRIES:
+                        if attempt < max_retries:
                             raise ValueError("Empty response from LLM")
                         self.logger.error(f" Empty response after all retries")
                         result.response = "I apologize, but I'm having trouble processing your request right now. Please try again or call us directly."
@@ -222,25 +252,34 @@ class LLMRecognizer:
                         f"({result.confidence:.3f}, {result.confidence_level})"
                     )
 
-                if not self.test_mode and result.generated_response:
+                if not self.test_mode and planning_context is None and result.generated_response:
                     preview = result.generated_response[:60] + "..." if len(
                         result.generated_response) > 60 else result.generated_response
                     self.logger.info(f"Response: '{preview}'")
 
                 return result
 
+            except PlanningError as e:
+                self.stats["failed_queries"] += 1
+                return self._planning_failure(e.code, recognized_intent, original_conf)
             except json.JSONDecodeError as e:
+                if planning_context is not None:
+                    self.stats["failed_queries"] += 1
+                    return self._planning_failure("invalid_json", recognized_intent, original_conf)
                 last_error = f"JSON parsing failed: {str(e)}"
                 self.logger.error(f" JSON parsing error: {e}")
-                if attempt < MAX_RETRIES:
+                if attempt < max_retries:
                     continue
                 
                 self.stats["failed_queries"] += 1
                 return self._get_fallback_result(last_error, recognized_intent, original_conf)
             except Exception as e:
+                if planning_context is not None:
+                    self.stats["failed_queries"] += 1
+                    return self._planning_failure("model_failure", recognized_intent, original_conf)
                 last_error = f"API error: {str(e)}"
                 self.logger.error(f" API error: {e}")
-                if attempt < MAX_RETRIES:
+                if attempt < max_retries:
                     continue
 
                 self.stats["failed_queries"] += 1
@@ -256,9 +295,23 @@ class LLMRecognizer:
         conversation_history: Optional[List[Dict]] = None,
         recognized_intent: Optional[str] = None,
         original_conf: Optional[float] = None,
-        use_response_mode: bool = False
+        use_response_mode: bool = False,
+        planning_context: PlanningContext | None = None,
     ):
         """Call LLM API"""
+        if planning_context is not None:
+            system_prompt = templates.get_action_system_prompt(
+                valid_intents, recognized_intent, classify=not use_response_mode
+            )
+            user_prompt = templates.build_action_user_prompt(query, conversation_history, planning_context)
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            return self._planning_deadline.call(lambda: self._planning_client.chat(
+                model=self.model, messages=messages, format="json", options={"num_predict": MAX_OUTPUT_TOKENS}
+            ))
+
         system_prompt = self._get_system_prompt(
             valid_intents, recognized_intent, original_conf, use_response_mode
         )
@@ -281,7 +334,7 @@ class LLMRecognizer:
         valid_intents: List[str],
         recognized_intent: Optional[str] = None,
         original_conf: Optional[float] = None,
-        use_response_mode: bool = False
+        use_response_mode: bool = False,
     ) -> str:
         """Generate system prompt for intent classification or response generation"""
 
@@ -317,17 +370,30 @@ class LLMRecognizer:
         valid_intents: List[str],
         recognized_intent: Optional[str] = None,
         original_conf: Optional[float] = None,
-        use_response_mode: bool = False
+        use_response_mode: bool = False,
+        planning_context: PlanningContext | None = None,
     ) -> LLMResult:
         """Parse and validate API response, creating LLMResult"""
-        result_text = response.get("message", {}).get("content", "{}")
+        message = response.get("message", {})
+        if planning_context is not None and (
+            message.get("tool_calls") or response.get("done_reason") == "length"
+        ):
+            raise PlanningError("invalid_response")
+        result_text = message.get("content", "{}")
         if "eval_count" in response:
             self.stats["total_tokens_used"] += response.get("eval_count", 0)
         if "prompt_eval_count" in response:
             self.stats["total_tokens_used"] += response.get("prompt_eval_count", 0)
 
-        result_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', result_text.strip(), flags=re.MULTILINE).strip()
-        result = json.loads(result_text)
+        action_proposal = None
+        if planning_context is None:
+            result_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', result_text.strip(), flags=re.MULTILINE).strip()
+            result = json.loads(result_text)
+        else:
+            result = parse_action_response(
+                result_text, classify=not use_response_mode, valid_intents=valid_intents, context=planning_context
+            )
+            action_proposal = result.get("action_proposal")
 
         # Response Generation Mode: Use previous layer's intent
         if use_response_mode:
@@ -354,6 +420,9 @@ class LLMRecognizer:
         if self.test_mode:
             generated_response = ""
             response_text = ""
+        elif planning_context is not None:
+            generated_response = result["response"]
+            response_text = ACTION_PENDING if action_proposal is not None else ACTION_CLARIFICATION
         else:
             generated_response = result.get("response", "")
             if not generated_response.strip():
@@ -371,8 +440,18 @@ class LLMRecognizer:
             processing_method="llm",
             score_breakdown={"mode": mode, "response_generated": bool(generated_response)},
             error=False,
-            mode=mode
+            mode=mode,
+            action_proposal=action_proposal,
         )
+
+    def _planning_failure(
+        self, code: str, recognized_intent: str | None, original_conf: float | None
+    ) -> LLMResult:
+        self.logger.warning(f"Ollama planning failed: {code}")
+        result = self._get_fallback_result(code, recognized_intent, original_conf)
+        result.response = planning_failure_message(code)
+        result.action_error = code
+        return result
 
     def _get_fallback_result(
         self,
