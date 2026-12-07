@@ -146,6 +146,19 @@ python app.py
 
 Access the web interface at `http://localhost:5000`
 
+### Local action engine demo
+
+Set `ACTION_ENGINE_ENABLED=true` in `.env` and start the application with `python app.py`.
+The enabled demo listens on loopback and accepts same-origin Socket.IO connections.
+For example, say or type “Add two large Pepperonis,” then “Check out.” Review the
+cart in the browser and use **Confirm local order** to create a demonstration
+receipt. Voice and text share the cart. Disconnecting ends the cart session.
+
+The default order database is `.action-engine/orders.sqlite3`. Set
+`ACTION_ENGINE_DB_PATH` to a different private location if needed. Relative paths
+resolve from the repository root. Keep files inside the repository under the
+ignored `.action-engine/` directory. SQLite receipts persist across restarts.
+
 ### Windows Installation
 
 The project runs on Windows, but some dependencies (e.g., audio processing) may require additional setup. For best performance, use WSL 2 (Windows Subsystem for Linux) to follow the Ubuntu instructions above. Alternatively, install natively:

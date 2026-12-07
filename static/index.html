@@ -20,6 +20,19 @@
       </svg>
     </button>
 
+    <details id="cartPanel" class="cart-panel" hidden>
+      <summary>Cart <span id="cartSubtotal">$0.00</span></summary>
+      <div class="cart-body">
+        <ul id="cartItems" class="cart-items"></ul>
+        <p id="checkoutStatus" role="status"></p>
+        <div id="checkoutControls" class="checkout-controls" hidden>
+          <button type="button" id="confirmCheckout" disabled>Confirm local order</button>
+          <button type="button" id="cancelCheckout" disabled>Cancel review</button>
+        </div>
+        <p id="orderReceipt" class="order-receipt" role="status" hidden></p>
+      </div>
+    </details>
+
     <div class="voice-container" id="voiceContainer">
       <div class="voice-interface">
         <div class="voice-visualizer" id="voiceVisualizer">

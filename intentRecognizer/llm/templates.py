@@ -160,6 +160,11 @@ _TOOL_DESCRIPTIONS = {
 }
 
 
+def redact_action_secrets(text: str) -> str:
+    """Keep pasted checkout tokens and opaque backend identifiers out of turn text."""
+    return _OPAQUE_VALUE.sub("[redacted]", text)
+
+
 def get_action_system_prompt(
     valid_intents: list[str], recognized_intent: str | None, *, classify: bool
 ) -> str:
@@ -215,10 +220,10 @@ def build_action_user_prompt(
         if isinstance(message, str):
             # Include lookahead so the text limit cannot split a token before redaction.
             prefix = message[:_HISTORY_TEXT_LIMIT + _OPAQUE_VALUE_MAX_LENGTH]
-            text = _OPAQUE_VALUE.sub("[redacted]", prefix)[:_HISTORY_TEXT_LIMIT]
+            text = redact_action_secrets(prefix)[:_HISTORY_TEXT_LIMIT]
             recent.append({"role": entry["type"], "text": text})
     return json.dumps({
-        "query": _OPAQUE_VALUE.sub("[redacted]", query),
+        "query": redact_action_secrets(query),
         "history": recent,
         "catalog": [
             {

@@ -1,38 +1,20 @@
-from flask import Flask, request
-from flask_socketio import SocketIO, emit
-from flask_cors import CORS
 import sys
 import os
 import time
-import base64
 import logging
-from dotenv import load_dotenv
-from collections import defaultdict
-from utils.logger import setup_logging
-setup_logging(level=logging.INFO)
-
 import warnings
-warnings.filterwarnings('ignore', category=UserWarning, module='jieba')
-warnings.filterwarnings('ignore', message='.*is deprecated.*')
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+from utils.logger import setup_logging
 
-from intentRecognizer import IntentRecognizer
-from ttsModule import TTSService
-from asrModule import ASRService
-
-load_dotenv()
-
-app = Flask(__name__, static_folder='static', static_url_path='/static')
-SECRET_KEY = os.getenv('SECRET_KEY')
-if not SECRET_KEY:
-    raise ValueError("SECRET_KEY must be set in .env")
-app.config['SECRET_KEY'] = SECRET_KEY
-socketio = SocketIO(app, cors_allowed_origins="*", max_http_buffer_size=10 ** 7, manage_session=False)
-CORS(app)
+from action_engine import ActionEngine, Catalog, OrderRepository
+from conversation_runtime import ConversationRuntime, MAX_AUDIO_PAYLOAD, SpeechRecognitionBusy
 
 logger = logging.getLogger(__name__)
-
-session_conversations = defaultdict(list)
-MAX_CONVERSATION_HISTORY = 50                       # Max conversation turns to keep per session
+APP_ROOT = Path(__file__).resolve().parent
+_DEFAULT_SERVICE = object()
+_startup_lock = Lock()
 
 # PIPELINE CONFIGURATION
 ENABLE_ALGORITHMIC = True
@@ -61,6 +43,8 @@ ENABLE_AUDIO_PREPROCESSING = True                   # Noise reduction, Normaliza
 def initialize_intent_recognizer():
     """Initialize intent recognizer with error handling"""
     try:
+        from intentRecognizer import IntentRecognizer
+
         recognizer = IntentRecognizer(
             enable_logging=ENABLE_LOGGING,
             enable_algorithmic=ENABLE_ALGORITHMIC,
@@ -87,6 +71,8 @@ def initialize_intent_recognizer():
 def initialize_tts_service():
     """Initialize TTS service with error handling"""
     try:
+        from ttsModule import TTSService
+
         tts = TTSService(
             model_name=TTS_MODEL,
             device="auto", # "cuda" , "cpu" , "auto"
@@ -105,13 +91,15 @@ def initialize_tts_service():
         sys.exit(1)
 
 
-def initialize_asr_service():
+def initialize_asr_service(*, log_transcripts=True):
     """Initialize ASR service with error handling"""
     try:
+        from asrModule import ASRService
+
         asr = ASRService(
             model_size=ASR_MODEL,
             device="auto", # "cuda" , "cpu" , "auto"
-            enable_logging=ENABLE_LOGGING,
+            enable_logging=ENABLE_LOGGING and log_transcripts,
             enable_preprocessing=ENABLE_AUDIO_PREPROCESSING
         )
 
@@ -128,7 +116,7 @@ def initialize_asr_service():
         sys.exit(1)
 
 
-def perform_system_warmup():
+def perform_system_warmup(intent_recognizer, tts_service):
     """Warm up Local LLM and TTS components to eliminate cold start latency"""
 
     logger.info("Performing system warmup")
@@ -150,171 +138,30 @@ def perform_system_warmup():
             logger.warning(f"\nWarning: TTS warmup failed: {e}")
 
     total_warmup_time = time.time() - warmup_start
-    intent_recognizer.reset_statistics()
-    tts_service.reset_statistics()
+    if intent_recognizer:
+        intent_recognizer.reset_statistics()
+    if tts_service:
+        tts_service.reset_statistics()
     logger.info(f"Total System Warm-up Time: {total_warmup_time:.2f}s")
 
-def generate_tts_audio(tts, response):
+def generate_tts_audio(tts, response, *, unique=False):
     """Generate TTS audio and return URL"""
     if not (tts and response):
         return None
 
     try:
-        timestamp = int(time.time() * 1000)
-        audio_filename = f"response_{timestamp}.wav"
+        suffix = uuid4().hex if unique else int(time.time() * 1000)
+        audio_filename = f"response_{suffix}.wav"
         audio_path = tts.generate_speech(text=response, output_filename=audio_filename)
 
         if audio_path:
             return f"/static/audio/{audio_filename}"
-    except Exception as e:
-        logger.error(f"TTS generation error: {e}")
+    except Exception:
+        logger.warning("TTS generation failed")
 
     return None
 
-def get_session_id() -> str:
-    """Get or create a unique session ID for client"""
-    return request.sid  # type: ignore
-
-def add_to_conversation_history(session_id, entry_type, message, intent_info=None, audio_url=None, is_audio=False):
-    """Add entry to conversation history for a specific session"""
-    entry = {
-        'type': entry_type,
-        'message': message,
-        'timestamp': int(time.time() * 1000),
-        'audio': is_audio
-    }
-
-    if intent_info:
-        entry.update({
-            'intent': intent_info.intent,
-            'confidence': intent_info.confidence_level,
-            'similarity': intent_info.confidence,
-            'layer_used': intent_info.layer_used,
-            'processing_method': intent_info.processing_method,
-            'audio_url': audio_url
-        })
-
-    session_conversations[session_id].append(entry)
-
-    # Enforce maximum conversation history limit
-    if len(session_conversations[session_id]) > MAX_CONVERSATION_HISTORY:
-        session_conversations[session_id] = session_conversations[session_id][-MAX_CONVERSATION_HISTORY:]
-
-def process_user_input(session_id, user_text, is_audio=False):
-    """Process user input and generate response for a specific session"""
-    add_to_conversation_history(session_id, 'user', user_text, is_audio=is_audio)
-
-    conversation_history = session_conversations[session_id]
-    intent_info = intent_recognizer.recognize_intent(user_text, conversation_history)
-    response = intent_info.response
-
-    audio_url = generate_tts_audio(tts_service, response)
-
-    add_to_conversation_history(session_id, 'assistant', response, intent_info, audio_url, is_audio)
-
-    return {
-        'user_text': user_text,
-        'assistant_response': response,
-        'conversation_history': conversation_history,
-        'intent_info': {
-            'intent': intent_info.intent,
-            'confidence': intent_info.confidence_level,
-            'similarity': intent_info.confidence,
-            'layer_used': intent_info.layer_used,
-            'processing_method': intent_info.processing_method,
-        },
-        'audio_url': audio_url
-    }
-
-@socketio.on('connect')
-def handle_connect():
-    session_id = get_session_id()
-    logger.info(f'Client connected : [{session_id}]')
-
-@socketio.on('disconnect')
-def handle_disconnect():
-    session_id = get_session_id()
-    logger.info(f'Client disconnected : [{session_id}]')
-    # Clean up session data
-    if session_id in session_conversations:
-        del session_conversations[session_id]
-
-@socketio.on('voice_input')
-def handle_voice_input(data):
-    """Handle incoming voice audio for transcription and processing"""
-    if not asr_service:
-        emit('error', {'message': 'ASR service not available'})
-        return
-
-    try:
-        session_id = get_session_id()
-        audio_data = data.get('audio')
-        if not audio_data:
-            emit('error', {'message': 'No audio data received'})
-            return
-
-        audio_bytes = base64.b64decode(audio_data.split(',')[1] if ',' in audio_data else audio_data)
-
-        emit('transcription_status', {'status': 'processing'})
-
-        transcribed_text, confidence = asr_service.transcribe_audio_data(audio_bytes)
-
-        if not transcribed_text:
-            emit('transcription_result', {
-                'text': '',
-                'confidence': 0.0,
-                'error': 'No speech detected'
-            })
-            return
-
-        emit('transcription_result', {
-            'text': transcribed_text,
-            'confidence': confidence
-        })
-
-        result = process_user_input(session_id, transcribed_text, is_audio=True)
-        result['transcribed_text'] = transcribed_text
-
-        emit('voice_response', result)
-
-    except Exception as e:
-        logger.error(f" Voice input error: {e}", exc_info=True)
-        emit('error', {'message': f'Processing error: {str(e)}'})
-
-@socketio.on('text_input')
-def handle_text_input(data):
-    """Handle incoming text messages directly without ASR"""
-    try:
-        session_id = get_session_id()
-        text = data.get('text')
-        if not text:
-            emit('error', {'message': 'No text received'})
-            return
-
-        result = process_user_input(session_id, text, is_audio=False)
-
-        emit('text_response', result)
-
-    except Exception as e:
-        logger.error(f"Text input error: {e}", exc_info=True)
-        emit('error', {'message': f'Processing error: {str(e)}'})
-
-@socketio.on('clear_history')
-def handle_clear_history():
-    session_id = get_session_id()
-    session_conversations[session_id].clear()
-    logger.info(f'Cleared History : [{session_id}]')
-    emit('history_cleared')
-
-@app.route('/')
-def index():
-    """Static HTML page"""
-    return app.send_static_file('index.html')
-
-@app.route('/statistics')
-def get_statistics():
-    """Get system statistics including layer usage, TTS, and ASR"""
-    from flask import jsonify
+def _statistics(intent_recognizer, tts_service, asr_service):
     stats = intent_recognizer.get_statistics()
 
     stats.pop('intent_distribution', None)
@@ -338,26 +185,155 @@ def get_statistics():
 
     organized['layers'].get('algorithmic_layer', {}).pop('patterns_evaluated', None)
 
-    return jsonify(organized)
+    return organized
 
-# System Start
-intent_recognizer = initialize_intent_recognizer()
-tts_service = initialize_tts_service()
-asr_service = initialize_asr_service()
 
-layers = []
-if ENABLE_ALGORITHMIC:
-    layers.append("Algorithmic")
-if ENABLE_SEMANTIC:
-    layers.append("Semantic")
-if ENABLE_LLM:
-    model_type = "Cloud" if LLM_MODEL.endswith('-cloud') else "Local"
-    layers.append(f"LLM (Ollama-{model_type})")
-pipeline = "Pipeline: " + " -> ".join(layers)
-logger.info(pipeline)
+def _action_engine_enabled(environ):
+    value = environ.get("ACTION_ENGINE_ENABLED", "false").strip().lower()
+    if value in ("true", "1"):
+        return True
+    if value in ("false", "0"):
+        return False
+    raise ValueError("ACTION_ENGINE_ENABLED must be true, false, 1, or 0")
 
-# System Warmup
-perform_system_warmup()
 
-if __name__ == '__main__':
-    socketio.run(app, debug=True, host='0.0.0.0', port=5000, log_output=True)
+def _order_database_path(environ):
+    raw = environ.get("ACTION_ENGINE_DB_PATH", ".action-engine/orders.sqlite3").strip()
+    if not raw or raw == ":memory:":
+        raise ValueError("ACTION_ENGINE_DB_PATH must identify a database file")
+    path = (APP_ROOT / Path(raw).expanduser()).resolve()
+    private_directory = APP_ROOT / ".action-engine"
+    if path.is_relative_to((APP_ROOT / "static").resolve()):
+        raise ValueError("The action engine database must be outside static/")
+    if path.is_relative_to(APP_ROOT) and not path.is_relative_to(private_directory):
+        raise ValueError("Use .action-engine/ for a database inside the repository")
+    if path.is_dir() or path == private_directory:
+        raise ValueError("ACTION_ENGINE_DB_PATH must identify a database file")
+    return path
+
+
+def create_app(
+    *, environ=None, recognizer=None,
+    tts_service=_DEFAULT_SERVICE, asr_service=_DEFAULT_SERVICE, warmup=False,
+):
+    """Build the Socket.IO app with optional injected services for model-free tests."""
+    from flask import Flask, jsonify, request
+    from flask_cors import CORS
+    from flask_socketio import SocketIO
+
+    if environ is None:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+        environ = os.environ
+
+    secret_key = environ.get("SECRET_KEY")
+    if not secret_key:
+        raise ValueError("SECRET_KEY must be set in .env")
+    enabled = _action_engine_enabled(environ)
+    engine = None
+    if enabled:
+        if not ENABLE_LLM or TEST_MODE:
+            raise ValueError("The action engine requires LLM response generation")
+        path = _order_database_path(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        engine = ActionEngine(Catalog(), OrderRepository(path))
+
+    app = Flask(__name__, static_folder='static', static_url_path='/static')
+    app.config.update(SECRET_KEY=secret_key, ACTION_ENGINE_ENABLED=enabled)
+    # The enabled runtime uses native locks and blocking model/SQLite calls.
+    socketio = SocketIO(
+        app, async_mode="threading" if enabled else None, max_http_buffer_size=MAX_AUDIO_PAYLOAD,
+        cors_allowed_origins=None if enabled else "*", manage_session=False,
+    )
+    if not enabled:
+        CORS(app)
+
+    if recognizer is None:
+        recognizer = initialize_intent_recognizer()
+    if tts_service is _DEFAULT_SERVICE:
+        tts_service = initialize_tts_service()
+    if asr_service is _DEFAULT_SERVICE:
+        # The ASR service can log a preview before turn text has been redacted.
+        asr_service = initialize_asr_service(log_transcripts=not enabled)
+    if warmup:
+        perform_system_warmup(recognizer, tts_service)
+
+    asr_lock = Lock()
+    tts_lock = Lock()
+
+    def transcribe(audio):
+        if not enabled:
+            return asr_service.transcribe_audio_data(audio)
+        if not asr_lock.acquire(blocking=False):
+            raise SpeechRecognitionBusy
+        try:
+            return asr_service.transcribe_audio_data(audio)
+        finally:
+            asr_lock.release()
+
+    def speak(response):
+        if not enabled:
+            return generate_tts_audio(tts_service, response)
+        if not tts_lock.acquire(blocking=False):
+            return None
+        try:
+            return generate_tts_audio(tts_service, response, unique=True)
+        finally:
+            tts_lock.release()
+
+    def emit_to_connection(event, payload, sid):
+        socketio.emit(event, payload, to=sid)
+
+    runtime = ConversationRuntime(
+        recognizer.recognize_intent, transcribe if asr_service else None, speak, emit_to_connection, engine
+    )
+
+    @socketio.on("connect")
+    def handle_connect(auth=None):
+        runtime.connect(request.sid)
+
+    @socketio.on("disconnect")
+    def handle_disconnect(reason=None):
+        runtime.disconnect(request.sid)
+
+    def handler(event):
+        def receive(payload=None, *extra):
+            return runtime.handle(request.sid, event, [] if extra else payload)
+        return receive
+
+    for event in ("voice_input", "text_input", "clear_history", "confirm_checkout", "cancel_checkout"):
+        socketio.on_event(event, handler(event))
+
+    @app.route("/")
+    def index():
+        return app.send_static_file("index.html")
+
+    @app.route("/statistics")
+    def get_statistics():
+        return jsonify(_statistics(recognizer, tts_service, asr_service))
+
+    return app
+
+
+def __getattr__(name):
+    """Preserve module-level app/socketio entry points without eager model imports."""
+    if name not in ("app", "socketio"):
+        raise AttributeError(name)
+    with _startup_lock:
+        if name not in globals():
+            application = create_app(warmup=True)
+            globals().update(app=application, socketio=application.extensions["socketio"])
+        return globals()[name]
+
+
+if __name__ == "__main__":
+    setup_logging(level=logging.INFO)
+    warnings.filterwarnings("ignore", category=UserWarning, module="jieba")
+    warnings.filterwarnings("ignore", message=".*is deprecated.*")
+    app = create_app(warmup=True)
+    socketio = app.extensions["socketio"]
+    if app.config["ACTION_ENGINE_ENABLED"]:
+        socketio.run(app, host="127.0.0.1", port=5000, allow_unsafe_werkzeug=True)
+    else:
+        socketio.run(app, debug=True, host="0.0.0.0", port=5000, log_output=True)

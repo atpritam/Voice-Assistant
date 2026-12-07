@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 ToolData = tuple[MenuVariant, ...] | CartSnapshot | CheckoutReview
 ToolCode = CartErrorCode | Literal[
     "ok", "no_proposal", "invalid_proposal", "unknown_tool", "invalid_arguments",
-    "internal_error", "empty_cart", "session_closed", "checkout_unavailable",
+    "internal_error", "empty_cart", "session_closed", "checkout_unavailable", "stale_cart",
 ]
 
 
@@ -94,7 +94,9 @@ class ActionEngine:
             "clear_cart": _Tool({}, self._carts.clear_cart, mutates_cart=True),
         }
 
-    def execute(self, proposal: object, context: ExecutionContext) -> ToolResult:
+    def execute(
+        self, proposal: object, context: ExecutionContext, *, expected_revision: int | None = None
+    ) -> ToolResult:
         """Validate one decoded JSON object, or accept None for an absent proposal."""
         if proposal is None:
             return ToolResult("no_proposal")
@@ -124,6 +126,11 @@ class ActionEngine:
                     return ToolResult("ok", tool=tool_name, data=EMPTY_CART)
                 return ToolResult("session_closed", tool=tool_name)
             try:
+                if (
+                    expected_revision is not None
+                    and self._carts.get_cart(session.owner).revision != expected_revision
+                ):
+                    return ToolResult("stale_cart", tool=tool_name)
                 if review_requested:
                     cart = self._carts.get_cart(session.owner)
                     return self._review_cart(session, cart)

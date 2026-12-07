@@ -1,4 +1,4 @@
-const socket = io()
+const socket = io({ autoConnect: false })
 
 const DOM = {
   orb: null,
@@ -23,6 +23,12 @@ let isProcessing = false
 let isConnected = false
 let currentMode = "voice"
 let conversationHistory = []
+let pendingInput = null
+let checkoutChallenge = null
+let checkoutPending = false
+let checkoutRetry = false
+
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
 
 function initializeDOM() {
   DOM.orb = document.getElementById("orb")
@@ -38,6 +44,10 @@ function initializeDOM() {
   DOM.chatInput = document.getElementById("chatInput")
   DOM.sendBtn = document.getElementById("sendBtn")
   DOM.chatResponseAudio = document.getElementById("chatResponseAudio")
+  for (const id of ["cartPanel", "cartSubtotal", "cartItems", "checkoutStatus", "checkoutControls",
+    "confirmCheckout", "cancelCheckout", "orderReceipt"]) {
+    DOM[id] = document.getElementById(id)
+  }
 }
 
 function initializeEventListeners() {
@@ -61,8 +71,23 @@ function initializeEventListeners() {
   socket.on("text_response", handleTextResponse)
   socket.on("error", handleError)
   socket.on("history_cleared", () => {
-      DOM.chatMessages.innerHTML = ""
+    conversationHistory = []
+    DOM.chatMessages.replaceChildren()
+    clearCheckout()
   })
+  socket.on("action_state", ({ cart }) => {
+    DOM.cartPanel.hidden = false
+    renderCart(cart)
+  })
+  socket.on("checkout_challenge", (challenge) => {
+    checkoutChallenge = challenge
+    checkoutRetry = false
+    DOM.checkoutStatus.textContent = "Review ready. Confirm to create a local demonstration order."
+    DOM.cartPanel.open = true
+    updateCheckoutControls()
+  })
+  DOM.confirmCheckout.addEventListener("click", () => sendCheckout("confirm_checkout"))
+  DOM.cancelCheckout.addEventListener("click", () => sendCheckout("cancel_checkout"))
 }
 
 function handleConnect() {
@@ -70,13 +95,25 @@ function handleConnect() {
   isConnected = true
   updateConnectionStatus(true)
   updateStatusMessage("Tap to speak")
-  socket.emit("clear_history")
   conversationHistory = []
+  DOM.chatMessages.replaceChildren()
 }
 
 function handleDisconnect() {
   console.log("Disconnected from server")
   isConnected = false
+  pendingInput = null
+  checkoutPending = false
+  clearCheckout()
+  DOM.cartPanel.hidden = true
+  DOM.cartPanel.open = false
+  DOM.orderReceipt.hidden = true
+  DOM.orderReceipt.textContent = ""
+  if (isRecording && mediaRecorder?.state === "recording") stopRecording()
+  isProcessing = false
+  setOrbState("")
+  DOM.sendBtn.disabled = false
+  removeLoadingIndicator()
   updateConnectionStatus(false)
   updateStatusMessage("Disconnected")
 }
@@ -103,11 +140,12 @@ function handleOrbClick() {
 }
 
 async function startRecording() {
-  if (isProcessing) {
+  if (isProcessing || pendingInput || checkoutPending) {
     console.log("Still processing previous request")
     return
   }
 
+  const connectionId = socket.id
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -117,6 +155,10 @@ async function startRecording() {
         noiseSuppression: true,
       },
     })
+    if (socket.id !== connectionId || pendingInput || checkoutPending || isRecording) {
+      stream.getTracks().forEach((track) => track.stop())
+      return
+    }
 
     audioChunks = []
     mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" })
@@ -125,10 +167,11 @@ async function startRecording() {
       if (event.data.size > 0) audioChunks.push(event.data)
     }
 
-    mediaRecorder.onstop = handleRecordingStop
+    mediaRecorder.onstop = () => handleRecordingStop(connectionId)
 
     mediaRecorder.start()
     isRecording = true
+    updateCheckoutControls()
     setOrbState("listening")
     updateStatusMessage("Listening")
     console.log("Recording started")
@@ -140,8 +183,10 @@ async function startRecording() {
 
 function stopRecording() {
   if (mediaRecorder && isRecording) {
+    if (isConnected) pendingInput = "voice_input"
     mediaRecorder.stop()
     isRecording = false
+    updateCheckoutControls()
     mediaRecorder.stream.getTracks().forEach((track) => track.stop())
     setOrbState("processing")
     updateStatusMessage("Processing")
@@ -149,11 +194,21 @@ function stopRecording() {
   }
 }
 
-async function handleRecordingStop() {
+function handleRecordingStop(connectionId) {
+  if (!isConnected || connectionId !== socket.id) return
   isProcessing = true
+  pendingInput = "voice_input"
+  updateCheckoutControls()
   const audioBlob = new Blob(audioChunks, { type: "audio/webm" })
   const reader = new FileReader()
-  reader.onloadend = () => socket.emit("voice_input", { audio: reader.result })
+  reader.onload = () => {
+    if (isConnected && connectionId === socket.id) socket.emit("voice_input", { audio: reader.result })
+  }
+  reader.onerror = () => {
+    if (isConnected && connectionId === socket.id) {
+      handleError({ source: "voice_input", message: "The recording could not be read." })
+    }
+  }
   reader.readAsDataURL(audioBlob)
 }
 
@@ -172,6 +227,8 @@ function handleTranscriptionResult(data) {
     updateStatusMessage(data.error)
     setOrbState("")
     isProcessing = false
+    pendingInput = null
+    updateCheckoutControls()
     return
   }
 
@@ -182,7 +239,8 @@ function handleTranscriptionResult(data) {
 }
 
 function handleVoiceResponse(data) {
-  console.log("Voice response:", data)
+  pendingInput = null
+  applyTurnCart(data)
 
   if (data.conversation_history) conversationHistory = data.conversation_history
   if (data.assistant_response) showTranscript(data.assistant_response, "assistant")
@@ -197,7 +255,8 @@ function handleVoiceResponse(data) {
 }
 
 function handleTextResponse(data) {
-  console.log("Text response:", data)
+  pendingInput = null
+  applyTurnCart(data)
 
   if (data.conversation_history) conversationHistory = data.conversation_history
 
@@ -218,16 +277,18 @@ function handleTextResponse(data) {
 }
 
 function handleError(data) {
-  console.error("Server error:", data)
-
-  if (currentMode === "voice") {
+  if (pendingInput === data.source) pendingInput = null
+  updateCheckoutControls()
+  if (data.source === "voice_input" || (!data.source && currentMode === "voice")) {
     updateStatusMessage("Error: " + data.message)
     setOrbState("")
     isProcessing = false
-  } else {
+  } else if (data.source === "text_input" || !data.source) {
     removeLoadingIndicator()
     addChatMessage("Error: " + data.message, "system", null)
     DOM.sendBtn.disabled = false
+  } else if (data.source === "clear_history" && !DOM.cartPanel.hidden) {
+    DOM.checkoutStatus.textContent = data.message
   }
 }
 
@@ -353,21 +414,104 @@ function removeLoadingIndicator() {
 function sendTextMessage() {
   const message = DOM.chatInput.value.trim()
 
-  if (!message) return
+  if (!message || pendingInput || checkoutPending || isRecording) return
 
   if (!isConnected) {
     addChatMessage("Not connected to server", "system", null)
     return
   }
 
-  addChatMessage(message, "user", null)
+  const displayMessage = DOM.cartPanel.hidden ? message : message.replace(
+    /(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{43}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32})(?![A-Za-z0-9_-])/g,
+    "[redacted]"
+  )
+  addChatMessage(displayMessage, "user", null)
   DOM.chatInput.value = ""
   DOM.sendBtn.disabled = true
 
   addLoadingIndicator()
 
+  pendingInput = "text_input"
+  updateCheckoutControls()
   socket.emit("text_input", { text: message })
-  console.log("Sent text message:", message)
+}
+
+function renderCart(cart) {
+  if (checkoutChallenge && checkoutChallenge.cart_revision !== cart.revision) {
+    clearCheckout("Cart changed. Request a new checkout review.")
+  }
+  const amount = (cents) => dollars.format(cents / 100)
+  DOM.cartSubtotal.textContent = amount(cart.subtotal_cents)
+  const lines = cart.lines.map((line) => {
+    const item = document.createElement("li")
+    item.textContent = `${line.quantity} × ${line.size} ${line.display_name} · ${amount(line.unit_price_cents)} each · ${amount(line.subtotal_cents)}`
+    return item
+  })
+  if (!lines.length) {
+    const item = document.createElement("li")
+    item.textContent = "Your cart is empty."
+    lines.push(item)
+  }
+  DOM.cartItems.replaceChildren(...lines)
+}
+
+function updateCheckoutControls() {
+  DOM.checkoutControls.hidden = !checkoutChallenge
+  const disabled = !checkoutChallenge || !isConnected || checkoutPending || pendingInput !== null || isRecording
+  DOM.confirmCheckout.disabled = disabled
+  DOM.cancelCheckout.disabled = disabled
+  DOM.confirmCheckout.textContent = checkoutRetry ? "Retry confirmation" : "Confirm local order"
+}
+
+function clearCheckout(message = "") {
+  checkoutChallenge = null
+  checkoutRetry = false
+  DOM.checkoutStatus.textContent = message
+  updateCheckoutControls()
+}
+
+function applyTurnCart(data) {
+  if (data.cart) renderCart(data.cart)
+  if (data.checkout_review) clearCheckout("Checkout review requested.")
+  updateCheckoutControls()
+}
+
+function sendCheckout(event) {
+  if (!checkoutChallenge || !isConnected || checkoutPending || pendingInput || isRecording) return
+  const connectionId = socket.id
+  const confirming = event === "confirm_checkout"
+  const payload = confirming ? { token: checkoutChallenge.token } : {}
+  checkoutPending = true
+  DOM.checkoutStatus.textContent = confirming ? "Confirming checkout…" : "Canceling review…"
+  updateCheckoutControls()
+
+  socket.timeout(10000).emit(event, payload, (error, result) => {
+    if (connectionId !== socket.id) return
+    checkoutPending = false
+    if (error || !result) {
+      checkoutRetry = confirming
+      DOM.checkoutStatus.textContent = "No checkout response received. You can retry."
+      updateCheckoutControls()
+      return
+    }
+    if (result.cart) renderCart(result.cart)
+    if (result.ok) {
+      clearCheckout(result.receipt ? "" : result.message)
+      if (result.receipt) {
+        DOM.orderReceipt.textContent = result.message
+        DOM.orderReceipt.hidden = false
+        if (result.audio_url) {
+          playAudio(result.audio_url, currentMode === "voice" ? DOM.responseAudio : DOM.chatResponseAudio)
+        }
+      }
+    } else if (["persistence_error", "turn_busy", "internal_error"].includes(result.code)) {
+      checkoutRetry = confirming
+      DOM.checkoutStatus.textContent = result.message
+    } else {
+      clearCheckout(result.message)
+    }
+    updateCheckoutControls()
+  })
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -376,6 +520,7 @@ document.addEventListener("DOMContentLoaded", () => {
   try {
     initializeDOM()
     initializeEventListeners()
+    socket.connect()
     console.log("Voice Assistant initialized successfully")
   } catch (error) {
     console.error("Failed to initialize Voice Assistant:", error)

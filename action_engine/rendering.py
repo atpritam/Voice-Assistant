@@ -18,6 +18,7 @@ _TOOL_ERRORS = {
     "empty_cart": "Your cart is empty. Add a pizza before reviewing checkout.",
     "session_closed": "This cart session has ended. Start a new cart to continue.",
     "checkout_unavailable": "Checkout review is currently unavailable.",
+    "stale_cart": "Your cart changed while I was planning that action. Please try again.",
 }
 _CONFIRMATION_ERRORS = {
     "confirmation_required": "Please explicitly confirm the reviewed cart to continue.",
