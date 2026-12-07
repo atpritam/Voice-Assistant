@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from importlib.util import find_spec
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from action_engine import ActionEngine, Catalog, OrderRepository
-from app import _action_engine_enabled, _order_database_path, create_app
+from app import _action_engine_enabled, _order_database_path, create_app, generate_tts_audio
 from conversation_runtime import ConversationRuntime, SpeechRecognitionBusy
 from intentRecognizer.llm import LLMRecognizer
 
@@ -89,14 +90,17 @@ class RuntimeTests(unittest.TestCase):
     def test_feature_disabled_keeps_legacy_text_and_response_shape(self):
         runtime = ConversationRuntime(self.recognize, self.transcribe, self.speak, self.emitter)
         runtime.connect("legacy")
-        runtime.handle("legacy", "text_input", {"text": "add"})
+        runtime.handle("legacy", "text_input", {"text": " add ", "metadata": True})
         result = self.event("text_response", "legacy")
         self.assertEqual(result["assistant_response"], LEGACY)
         self.assertEqual(result["audio_url"], "/static/audio/response.wav")
         self.assertNotIn("cart", result)
         self.assertNotIn("planning_context", self.recognize.call_args.kwargs)
+        self.assertEqual(self.recognize.call_args.args[0], " add ")
         self.assertEqual(len([e for e in self.events if e[2] == "legacy"]), 1)
         self.assertEqual(runtime.handle("legacy", "confirm_checkout", {}).get("code"), "checkout_unavailable")
+        runtime.handle("legacy", "clear_history")
+        self.assertIsNone(self.event("history_cleared", "legacy"))
 
     def test_enabled_text_and_voice_share_one_server_priced_cart(self):
         first = self.text("add")
@@ -141,6 +145,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.voice("confirm order")["action"]["code"], "unknown_tool")
         self.assertEqual(self.row_count(), 0)
 
+    def test_model_cannot_clear_cart_without_an_explicit_current_command(self):
+        self.text("add")
+        self.recognize.side_effect = None
+        self.recognize.return_value = recognition({"tool": "clear_cart", "arguments": {}})
+        for text in ("What sizes do you have?", "Don't clear my cart.", "Say “clear my cart” to test."):
+            with self.subTest(text=text):
+                turn = self.text(text)
+                self.assertEqual(turn["action"]["code"], "explicit_clear_required")
+                self.assertEqual(turn["cart"]["total_units"], 2)
+        turn = self.voice("Please clear my cart.")
+        self.assertEqual(turn["action"]["code"], "ok")
+        self.assertEqual(turn["cart"]["total_units"], 0)
+
     def test_cross_session_token_is_rejected_and_owning_session_can_confirm(self):
         challenge = self.challenge()
         self.runtime.connect("bob")
@@ -181,6 +198,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(self.runtime.handle("alice", "cancel_checkout", {})["ok"])
         self.assertEqual(self.confirm(replacement)["code"], "invalid_token")
         self.assertEqual(self.row_count(), 0)
+
+    def test_review_that_expires_during_speech_never_advertises_a_ready_challenge(self):
+        self.text("add")
+
+        def delayed_speech(_response):
+            self.now += 301
+            return "/static/audio/stale.wav"
+
+        self.speak.side_effect = delayed_speech
+        result = self.text("review")
+        self.assertEqual(result["action"]["code"], "confirmation_expired")
+        self.assertIn("checkout review expired", result["assistant_response"])
+        self.assertIsNone(result["audio_url"])
+        self.assertNotIn("checkout_review", result)
+        self.assertFalse(any(event == "checkout_challenge" for event, _, _ in self.events))
+        self.assertEqual(result["cart"]["total_units"], 2)
 
     def test_disconnect_mid_asr_discards_late_transcript_and_response(self):
         entered, release = Event(), Event()
@@ -320,6 +353,29 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(result["audio_url"])
         self.assertEqual(self.row_count(), 1)
 
+    def test_disconnect_during_receipt_speech_drops_ack_but_preserves_committed_order(self):
+        challenge = self.challenge()
+        entered, release = Event(), Event()
+
+        def slow_speech(_response):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError("speech not released")
+            return None
+
+        self.speak.side_effect = slow_speech
+        future = self.background(self.confirm, challenge)
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(self.row_count(), 1)
+            self.runtime.disconnect("alice")
+            self.runtime.connect("alice")
+        finally:
+            release.set()
+        self.assertIsNone(future.result(timeout=3))
+        self.assertEqual(self.confirm(challenge)["code"], "invalid_token")
+        self.assertEqual(self.row_count(), 1)
+
     def test_sqlite_failure_returns_retryable_error_without_clearing_cart(self):
         challenge = self.challenge()
         with patch.object(self.orders, "create_order", side_effect=sqlite3.OperationalError):
@@ -361,7 +417,7 @@ class RuntimeTests(unittest.TestCase):
         self.recognize.side_effect = plan
         self.speak.side_effect = RuntimeError(token)
         with self.assertLogs("conversation_runtime", level="WARNING") as logs:
-            turn = self.voice(f"Review {token}")
+            turn = self.voice(f"Review prefix{token}suffix")
         self.assertNotIn(token, json.dumps(turn))
         self.assertNotIn(token, repr(self.recognize.call_args))
         self.assertNotIn(token, repr(ollama.chat.call_args))
@@ -380,6 +436,33 @@ class RuntimeTests(unittest.TestCase):
         self.runtime.connect("alice")
         self.assertEqual(self.confirm(challenge)["code"], "invalid_token")
         self.assertEqual(self.text("cart")["cart"]["total_units"], 0)
+
+    def test_action_audio_is_private_bounded_and_excluded_from_history(self):
+        tts = Mock()
+        paths = []
+
+        def synthesize(*, text, output_filename):
+            path = Path(output_filename)
+            paths.append(path)
+            path.write_bytes(b"RIFF-demo-wave")
+            return str(path)
+
+        tts.generate_speech.side_effect = synthesize
+        runtime = ConversationRuntime(
+            self.recognize, self.transcribe,
+            lambda response: generate_tts_audio(tts, response, private=True), self.emitter, self.engine,
+        )
+        runtime.connect("private-audio")
+        runtime.handle("private-audio", "text_input", {"text": "add"})
+        result = self.event("text_response", "private-audio")
+        audio = result["audio_url"]
+        self.assertEqual(audio, "data:audio/wav;base64," + base64.b64encode(b"RIFF-demo-wave").decode())
+        self.assertIsNone(result["conversation_history"][-1]["audio_url"])
+        self.assertTrue(all(owner == "private-audio" for _, data, owner in self.events if audio in json.dumps(data)))
+        self.assertTrue(all(path.is_absolute() and not path.parent.exists() for path in paths))
+        with patch("app.MAX_PRIVATE_AUDIO_BYTES", 3):
+            self.assertIsNone(generate_tts_audio(tts, "verification", private=True))
+        self.assertTrue(all(not path.exists() for path in paths))
 
 
 class StartupConfigurationTests(unittest.TestCase):
@@ -488,6 +571,43 @@ class SocketTransportTests(unittest.TestCase):
         self.assertIn("history_cleared", self.pop(alice))
         self.assertEqual(alice.emit("confirm_checkout", {"token": token}, callback=True)["code"], "invalid_token")
 
+    def test_real_private_audio_reaches_only_the_owning_turn_and_receipt(self):
+        generated_audio = []
+        tts = Mock()
+
+        def synthesize(*, text, output_filename):
+            path = Path(output_filename)
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\x00\x00" * 80)
+            generated_audio.append((path, path.read_bytes()))
+            return str(path)
+
+        def assert_private_audio(payload):
+            path, data = generated_audio[-1]
+            self.assertEqual(payload["audio_url"], "data:audio/wav;base64," + base64.b64encode(data).decode())
+            self.assertFalse(path.exists())
+            self.assertEqual(self.pop(bob), {})
+
+        tts.generate_speech.side_effect = synthesize
+        app = self.setup_app(tts=tts)
+        alice, bob = self.clients(app)
+        self.pop(alice)
+        self.pop(bob)
+        alice.emit("text_input", {"text": "add"})
+        turn = self.pop(alice)["text_response"]
+        assert_private_audio(turn)
+        self.assertIsNone(turn["conversation_history"][-1]["audio_url"])
+        alice.emit("voice_input", {"audio": to_audio("review")})
+        review = self.pop(alice)
+        assert_private_audio(review["voice_response"])
+        token = review["checkout_challenge"]["token"]
+        receipt = alice.emit("confirm_checkout", {"token": token}, callback=True)
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["receipt"]["subtotal_cents"], 4000)
+        assert_private_audio(receipt)
+        self.assertEqual(len(generated_audio), 3)
+
     def test_action_enabled_rejects_cross_origin_socket_handshake(self):
         app = self.setup_app()
         response = app.test_client().get(
@@ -495,6 +615,10 @@ class SocketTransportTests(unittest.TestCase):
             headers={"Origin": "https://untrusted.example"},
         )
         self.assertEqual(response.status_code, 400)
+        with tempfile.TemporaryDirectory() as directory:
+            app.static_folder = directory
+            (Path(directory) / "database.sqlite3").symlink_to(self.db)
+            self.assertEqual(app.test_client().get("/static/database.sqlite3").status_code, 404)
 
 
 if __name__ == "__main__":

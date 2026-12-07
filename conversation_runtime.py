@@ -3,6 +3,7 @@
 import base64
 import binascii
 import logging
+import re
 import time
 from _thread import LockType
 from dataclasses import asdict, dataclass, field
@@ -23,6 +24,11 @@ GET_CART = {"tool": "get_cart", "arguments": {}}
 GET_MENU = {"tool": "get_menu", "arguments": {}}
 CHECKOUT_EVENTS = {"confirm_checkout", "cancel_checkout"}
 BUSY_MESSAGE = "A request is already in progress. Please try again when it finishes."
+CLEAR_CART_COMMAND = re.compile(
+    r"(?:please\s+)?(?:(?:can|could|would) you\s+)?"
+    r"(?:clear|empty)\s+(?:(?:my|the)\s+)?(?:cart|basket)(?:\s+please)?[.!?]*",
+    re.IGNORECASE,
+)
 
 
 class SpeechRecognitionBusy(Exception):
@@ -109,7 +115,7 @@ class ConversationRuntime:
 
         try:
             if event == "text_input":
-                text = self._field(payload, "text")
+                text = self._field(payload, "text", strict=self._engine is not None)
                 if not text:
                     self._error(connection, event, "invalid_payload", "Send a nonempty text message.")
                 elif self._engine and len(text) > MAX_ACTION_TEXT:
@@ -122,7 +128,7 @@ class ConversationRuntime:
                 if not self._empty_payload(payload):
                     self._error(connection, event, "invalid_payload", "History clear takes no fields.")
                 elif self._clear_history(connection):
-                    self._publish(connection, "history_cleared", {})
+                    self._publish(connection, "history_cleared", {} if self._engine else None)
             elif event == "cancel_checkout":
                 return self._cancel_checkout(connection, payload)
             elif event == "confirm_checkout":
@@ -150,9 +156,9 @@ class ConversationRuntime:
         return None
 
     @staticmethod
-    def _field(payload: object, key: str) -> str | None:
-        if type(payload) is dict and payload.keys() == {key} and type(payload[key]) is str:
-            return payload[key].strip()
+    def _field(payload: object, key: str, *, strict=True) -> str | None:
+        if type(payload) is dict and (not strict or payload.keys() == {key}) and type(payload.get(key)) is str:
+            return payload[key].strip() if strict else payload[key]
         return None
 
     @staticmethod
@@ -163,7 +169,7 @@ class ConversationRuntime:
         if self._transcribe is None:
             self._error(connection, "voice_input", "asr_unavailable", "Speech recognition is unavailable.")
             return
-        data = self._field(payload, "audio")
+        data = self._field(payload, "audio", strict=self._engine is not None)
         try:
             if not data or len(data) > MAX_AUDIO_PAYLOAD:
                 raise ValueError
@@ -224,6 +230,13 @@ class ConversationRuntime:
                 if intent.action_error:
                     response = planning_failure_message(intent.action_error)
                     result["action"] = {"tool": None, "code": intent.action_error}
+                elif (
+                    type(intent.action_proposal) is dict
+                    and intent.action_proposal.get("tool") == "clear_cart"
+                    and not CLEAR_CART_COMMAND.fullmatch(text)
+                ):
+                    response = "To empty your cart, say or type “clear my cart.”"
+                    result["action"] = {"tool": "clear_cart", "code": "explicit_clear_required"}
                 elif intent.action_proposal is not None:
                     execution = self._engine.execute(
                         intent.action_proposal, connection.context, expected_revision=cart.revision
@@ -237,6 +250,7 @@ class ConversationRuntime:
                 response = redact_action_secrets(response)
 
         audio_url = self._speech(response)
+        challenge = None
         intent_info = {
             "intent": intent.intent, "confidence": intent.confidence_level, "similarity": intent.confidence,
             "layer_used": intent.layer_used, "processing_method": intent.processing_method,
@@ -244,19 +258,24 @@ class ConversationRuntime:
         with connection.lock:
             if connection.closed:
                 return
-            self._append(connection, "assistant", response, is_audio, {**intent_info, "audio_url": audio_url})
+            if review_id:
+                challenge = self._engine.get_confirmation_challenge(connection.context, review_id)
+                if challenge is None:
+                    response = "The checkout review expired. Request a new review."
+                    audio_url = None
+                    result["action"]["code"] = "confirmation_expired"
+                    result.pop("checkout_review", None)
+            self._append(connection, "assistant", response, is_audio, {
+                **intent_info, "audio_url": None if self._engine else audio_url,
+            })
             result.update(user_text=text, assistant_response=response, audio_url=audio_url,
                           intent_info=intent_info, conversation_history=list(connection.history))
             if is_audio:
                 result["transcribed_text"] = text
-        if self._publish(connection, "voice_response" if is_audio else "text_response", result) and review_id:
-            with connection.lock:
-                if not connection.closed:
-                    challenge = self._engine.get_confirmation_challenge(connection.context, review_id)
-                    if challenge is not None:
-                        self._emit("checkout_challenge", {
-                            "token": challenge.token, "cart_revision": result["cart"]["revision"],
-                        }, connection.sid)
+        if self._publish(connection, "voice_response" if is_audio else "text_response", result) and challenge:
+            self._publish(connection, "checkout_challenge", {
+                "token": challenge.token, "cart_revision": result["cart"]["revision"],
+            })
 
     def _cart(self, connection: _Connection):
         return self._engine.execute(GET_CART, connection.context).data
@@ -317,7 +336,7 @@ class ConversationRuntime:
         })
         del connection.history[:-MAX_HISTORY]
 
-    def _publish(self, connection: _Connection, event: str, data: dict) -> bool:
+    def _publish(self, connection: _Connection, event: str, data: dict | None) -> bool:
         with connection.lock:
             if connection.closed:
                 return False

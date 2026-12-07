@@ -1,11 +1,12 @@
+import base64
 import sys
 import os
 import time
 import logging
 import warnings
 from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Lock
-from uuid import uuid4
 from utils.logger import setup_logging
 
 from action_engine import ActionEngine, Catalog, OrderRepository
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 APP_ROOT = Path(__file__).resolve().parent
 _DEFAULT_SERVICE = object()
 _startup_lock = Lock()
+MAX_PRIVATE_AUDIO_BYTES = 4 * 1024 * 1024
 
 # PIPELINE CONFIGURATION
 ENABLE_ALGORITHMIC = True
@@ -116,7 +118,7 @@ def initialize_asr_service(*, log_transcripts=True):
         sys.exit(1)
 
 
-def perform_system_warmup(intent_recognizer, tts_service):
+def perform_system_warmup(intent_recognizer, tts_service, *, private_audio=False):
     """Warm up Local LLM and TTS components to eliminate cold start latency"""
 
     logger.info("Performing system warmup")
@@ -131,9 +133,12 @@ def perform_system_warmup(intent_recognizer, tts_service):
 
     if tts_service:
         try:
-            warmup_audio = tts_service.generate_speech("System warmup", output_filename="warmup.wav")
-            if warmup_audio and os.path.exists(warmup_audio):
-                os.unlink(warmup_audio)
+            if private_audio:
+                generate_tts_audio(tts_service, "System warmup", private=True)
+            else:
+                warmup_audio = tts_service.generate_speech("System warmup", output_filename="warmup.wav")
+                if warmup_audio and os.path.exists(warmup_audio):
+                    os.unlink(warmup_audio)
         except Exception as e:
             logger.warning(f"\nWarning: TTS warmup failed: {e}")
 
@@ -144,14 +149,25 @@ def perform_system_warmup(intent_recognizer, tts_service):
         tts_service.reset_statistics()
     logger.info(f"Total System Warm-up Time: {total_warmup_time:.2f}s")
 
-def generate_tts_audio(tts, response, *, unique=False):
-    """Generate TTS audio and return URL"""
+def generate_tts_audio(tts, response, *, private=False):
+    """Generate either connection-only audio or a legacy static WAV URL."""
     if not (tts and response):
         return None
 
     try:
-        suffix = uuid4().hex if unique else int(time.time() * 1000)
-        audio_filename = f"response_{suffix}.wav"
+        if private:
+            temp_root = Path(gettempdir()).resolve()
+            if temp_root.is_relative_to((APP_ROOT / "static").resolve()):
+                return None
+            with TemporaryDirectory(dir=temp_root, prefix="voice-assistant-audio-") as directory:
+                path = Path(directory) / "response.wav"
+                if tts.generate_speech(text=response, output_filename=str(path)):
+                    with path.open("rb") as audio:
+                        data = audio.read(MAX_PRIVATE_AUDIO_BYTES + 1)
+                    if 0 < len(data) <= MAX_PRIVATE_AUDIO_BYTES:
+                        return "data:audio/wav;base64," + base64.b64encode(data).decode("ascii")
+            return None
+        audio_filename = f"response_{int(time.time() * 1000)}.wav"
         audio_path = tts.generate_speech(text=response, output_filename=audio_filename)
 
         if audio_path:
@@ -217,7 +233,7 @@ def create_app(
     tts_service=_DEFAULT_SERVICE, asr_service=_DEFAULT_SERVICE, warmup=False,
 ):
     """Build the Socket.IO app with optional injected services for model-free tests."""
-    from flask import Flask, jsonify, request
+    from flask import Flask, abort, jsonify, request
     from flask_cors import CORS
     from flask_socketio import SocketIO
 
@@ -248,6 +264,14 @@ def create_app(
     )
     if not enabled:
         CORS(app)
+    else:
+        @app.before_request
+        def restrict_static_files():
+            if request.endpoint == "static":
+                static_root = Path(app.static_folder).resolve()
+                path = (static_root / request.view_args["filename"]).resolve()
+                if not path.is_relative_to(static_root):
+                    abort(404)
 
     if recognizer is None:
         recognizer = initialize_intent_recognizer()
@@ -257,7 +281,7 @@ def create_app(
         # The ASR service can log a preview before turn text has been redacted.
         asr_service = initialize_asr_service(log_transcripts=not enabled)
     if warmup:
-        perform_system_warmup(recognizer, tts_service)
+        perform_system_warmup(recognizer, tts_service, private_audio=enabled)
 
     asr_lock = Lock()
     tts_lock = Lock()
@@ -278,7 +302,7 @@ def create_app(
         if not tts_lock.acquire(blocking=False):
             return None
         try:
-            return generate_tts_audio(tts_service, response, unique=True)
+            return generate_tts_audio(tts_service, response, private=True)
         finally:
             tts_lock.release()
 

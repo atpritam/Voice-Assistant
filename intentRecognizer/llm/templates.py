@@ -147,7 +147,7 @@ def get_selective_business_info(res_info: Dict, intent: str) -> str:
 
 
 _OPAQUE_VALUE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{43}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32})(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{43,}|[a-fA-F0-9]{32}(?![A-Za-z0-9_-]))"
 )
 _HISTORY_TEXT_LIMIT = 500
 _OPAQUE_VALUE_MAX_LENGTH = 64

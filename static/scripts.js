@@ -27,6 +27,7 @@ let pendingInput = null
 let checkoutChallenge = null
 let checkoutPending = false
 let checkoutRetry = false
+let cartRevision = null
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
 
@@ -80,6 +81,7 @@ function initializeEventListeners() {
     renderCart(cart)
   })
   socket.on("checkout_challenge", (challenge) => {
+    if (challenge.cart_revision !== cartRevision) return
     checkoutChallenge = challenge
     checkoutRetry = false
     DOM.checkoutStatus.textContent = "Review ready. Confirm to create a local demonstration order."
@@ -104,6 +106,7 @@ function handleDisconnect() {
   isConnected = false
   pendingInput = null
   checkoutPending = false
+  cartRevision = null
   clearCheckout()
   DOM.cartPanel.hidden = true
   DOM.cartPanel.open = false
@@ -140,6 +143,10 @@ function handleOrbClick() {
 }
 
 async function startRecording() {
+  if (checkoutRetry) {
+    updateStatusMessage("Retry checkout confirmation first.")
+    return
+  }
   if (isProcessing || pendingInput || checkoutPending) {
     console.log("Still processing previous request")
     return
@@ -155,7 +162,7 @@ async function startRecording() {
         noiseSuppression: true,
       },
     })
-    if (socket.id !== connectionId || pendingInput || checkoutPending || isRecording) {
+    if (socket.id !== connectionId || pendingInput || checkoutPending || checkoutRetry || isRecording) {
       stream.getTracks().forEach((track) => track.stop())
       return
     }
@@ -414,7 +421,7 @@ function removeLoadingIndicator() {
 function sendTextMessage() {
   const message = DOM.chatInput.value.trim()
 
-  if (!message || pendingInput || checkoutPending || isRecording) return
+  if (!message || pendingInput || checkoutPending || checkoutRetry || isRecording) return
 
   if (!isConnected) {
     addChatMessage("Not connected to server", "system", null)
@@ -422,7 +429,7 @@ function sendTextMessage() {
   }
 
   const displayMessage = DOM.cartPanel.hidden ? message : message.replace(
-    /(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{43}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32})(?![A-Za-z0-9_-])/g,
+    /(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{43,}|[a-fA-F0-9]{32}(?![A-Za-z0-9_-]))/g,
     "[redacted]"
   )
   addChatMessage(displayMessage, "user", null)
@@ -437,6 +444,8 @@ function sendTextMessage() {
 }
 
 function renderCart(cart) {
+  if (cartRevision !== null && cart.revision < cartRevision) return false
+  cartRevision = cart.revision
   if (checkoutChallenge && checkoutChallenge.cart_revision !== cart.revision) {
     clearCheckout("Cart changed. Request a new checkout review.")
   }
@@ -453,13 +462,14 @@ function renderCart(cart) {
     lines.push(item)
   }
   DOM.cartItems.replaceChildren(...lines)
+  return true
 }
 
 function updateCheckoutControls() {
   DOM.checkoutControls.hidden = !checkoutChallenge
   const disabled = !checkoutChallenge || !isConnected || checkoutPending || pendingInput !== null || isRecording
   DOM.confirmCheckout.disabled = disabled
-  DOM.cancelCheckout.disabled = disabled
+  DOM.cancelCheckout.disabled = disabled || checkoutRetry
   DOM.confirmCheckout.textContent = checkoutRetry ? "Retry confirmation" : "Confirm local order"
 }
 
@@ -471,8 +481,12 @@ function clearCheckout(message = "") {
 }
 
 function applyTurnCart(data) {
-  if (data.cart) renderCart(data.cart)
-  if (data.checkout_review) clearCheckout("Checkout review requested.")
+  if (data.cart && !renderCart(data.cart)) return
+  if (data.action?.code === "confirmation_expired") {
+    clearCheckout("The checkout review expired. Request a new review.")
+  } else if (data.checkout_review) {
+    clearCheckout("Checkout review requested.")
+  }
   updateCheckoutControls()
 }
 
@@ -480,6 +494,7 @@ function sendCheckout(event) {
   if (!checkoutChallenge || !isConnected || checkoutPending || pendingInput || isRecording) return
   const connectionId = socket.id
   const confirming = event === "confirm_checkout"
+  if (!confirming && checkoutRetry) return
   const payload = confirming ? { token: checkoutChallenge.token } : {}
   checkoutPending = true
   DOM.checkoutStatus.textContent = confirming ? "Confirming checkout…" : "Canceling review…"
@@ -490,7 +505,9 @@ function sendCheckout(event) {
     checkoutPending = false
     if (error || !result) {
       checkoutRetry = confirming
-      DOM.checkoutStatus.textContent = "No checkout response received. You can retry."
+      DOM.checkoutStatus.textContent = confirming
+        ? "No confirmation response received. Retry confirmation before editing the cart."
+        : "No cancellation response received. You can retry."
       updateCheckoutControls()
       return
     }
