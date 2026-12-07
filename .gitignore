@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .env
 static/audio/
+.action-engine/
