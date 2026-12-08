@@ -481,8 +481,37 @@ node --test --test-isolation=none test/unit/test_checkout_browser.js
   injected services. Node tests exercise browser state with simulated events.
 - The injected-service demo serves the actual frontend with scripted proposals
   and a canned voice transcript. HTTP and Socket.IO handshake smoke checks were
-  completed. Manual browser acceptance and live behavior with Ollama, Whisper,
-  Sentence-BERT, and Coqui TTS remain unverified.
+  completed.
+
+### End-to-end browser check (December 2026)
+
+The full order flow was run in headless Chrome against the real server with
+`ACTION_ENGINE_ENABLED=true`. The Flask-SocketIO app, conversation runtime,
+action engine, SQLite order store, algorithmic intent layer, and frontend all
+ran unmodified. The LLM layer called a local stand-in for the Ollama HTTP API
+through the real `ollama` client, so prompt building and proposal validation
+ran as in production. Only the model output was scripted.
+
+All 16 checks passed with no browser console errors:
+
+| Step | Result |
+| --- | --- |
+| Greeting | Answered by the algorithmic layer |
+| "Show me the menu" | Menu and prices rendered from the catalog |
+| "Add two large Pepperoni pizzas" | Cart subtotal $40.00 |
+| "Show my cart" | Cart lines listed |
+| "Add a pizza" (ambiguous) | Clarification asked, cart unchanged |
+| "Remove one large Pepperoni pizza" | Subtotal $20.00 |
+| Voice turn (browser microphone capture, canned transcript) | Medium Margherita added to the same cart, $37.00 |
+| Checkout review, then cancel | Confirm button enabled, then disabled |
+| Cart change during a pending review | Review invalidated |
+| New review and confirm (double-clicked) | Receipt for $52.00, cart cleared, exactly one SQLite order |
+| Page reload | New connection with an empty cart |
+
+Still unverified: behavior with live models. Ollama (`llama3.2:3b-instruct-q4_K_M`),
+Whisper, Sentence-BERT, and Coqui TTS were not available in the test
+environment. Real model proposals can be less predictable than scripted ones,
+so run the flow above locally once with the models installed.
 
 ### Basic Comprehensive Test
 
