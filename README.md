@@ -12,6 +12,7 @@ A **hybrid intent recognition system** combining classical NLP pattern matching,
 
 - [Key Features](#key-features)
 - [Quick Start](#quick-start)
+- [AI Action Engine](#ai-action-engine)
 - [System Architecture](#system-architecture)
 - [System Requirements](#system-requirements)
 - [Configuration](#configuration)
@@ -145,6 +146,11 @@ python app.py
 ```
 
 Access the web interface at `http://localhost:5000`
+
+### Local action engine demo
+
+The [AI Action Engine](#ai-action-engine) adds an optional local cart and checkout
+workflow to the voice and text interface.
 
 ### Windows Installation
 
@@ -391,9 +397,92 @@ Access the web interface at `http://localhost:5000`
    ollama run llama3.2:3b-instruct-q4_K_M "Say hello in 5 words"
     ```
 
+## AI Action Engine
+
+The optional action engine adds business actions to the existing hybrid intent
+pipeline. Ollama can propose one structured JSON tool call per turn. The server
+validates the proposal against an allowlist, checks its arguments and the current
+cart revision, and renders the reply from the backend result. Prices come from
+the pizza catalog in `utils/res_info.json`. The engine calculates subtotals in
+integer cents using catalog prices and validated quantities.
+
+```json
+{"tool":"add_to_cart","arguments":{"item_id":"pepperoni","size":"large","quantity":2}}
+```
+
+| Tool | Example request |
+| --- | --- |
+| `get_menu` | Show me the menu. |
+| `add_to_cart` | Add two large Pepperoni pizzas. |
+| `get_cart` | Show my cart. |
+| `remove_from_cart` | Remove one large Pepperoni pizza. |
+| `clear_cart` | Clear my cart. |
+
+### Enable the local demo
+
+After the standard application setup, add the following to `.env` and restart
+with `python app.py`. Open `http://localhost:5000`. The enabled demo binds to
+loopback and uses same-origin Socket.IO.
+
+```dotenv
+ACTION_ENGINE_ENABLED=true
+ACTION_ENGINE_DB_PATH=.action-engine/orders.sqlite3
+```
+
+Set `ACTION_ENGINE_ENABLED=false` or omit it to use the conversational assistant
+without the cart UI. The database path shown is the default. Relative paths
+resolve from the repository root. Use the ignored `.action-engine/` directory
+for a database inside the checkout, or choose a private directory outside the
+repository. Saved receipts persist across restarts.
+
+### Order and confirm
+
+1. Say or type “Add two large Pepperoni pizzas,” then “Show my cart.” The cart
+   should show a **$40.00** subtotal. Text and voice share the same connection's
+   cart.
+2. Ask to check out. This requests a review through `get_cart` with
+   `review_for_checkout` enabled. Check the items and subtotal, then select
+   **Confirm local order** to create the SQLite order. The browser displays the
+   committed receipt and clears the cart.
+
+Checkout uses a private challenge tied to the reviewed cart revision and the
+server-owned connection. A cart change, cancellation, or expiry invalidates a
+pending review. A retry of a committed confirmation on the same active connection
+returns the original receipt. Disconnecting discards the cart and pending review.
+A new connection starts with its own cart and confirmation authority.
+
+This is a single-process local demonstration with connection-local carts. It has
+no account authentication, real payments, or external order submission. Checkout
+supports the priced pizza variants in the catalog. Natural-language proposals can
+misinterpret a request, so review the cart before confirming.
+
 ## Running Tests
 
 The project includes comprehensive test suites for the intent recognition pipeline. Tests are located in the `test/` directory.
+
+### Action engine tests
+
+Run these commands from the repository root. The Python tests use `unittest`
+and can run without model packages. To include the Flask-SocketIO tests, use an
+isolated environment with `Flask==3.1.2`, `Flask-SocketIO==5.5.1`, and
+`Flask-Cors==6.0.1` installed. The browser-state tests use Node's built-in test
+runner.
+
+```bash
+python -m unittest test.unit.test_action_engine test.unit.test_order_confirmation \
+  test.unit.test_action_proposals test.integration.test_action_socket
+node --test --test-isolation=none test/unit/test_checkout_browser.js
+```
+
+- Standalone backend tests cover catalog validation, pricing, cart isolation,
+  checkout, and SQLite replay protection.
+- Mocked LLM tests exercise proposal parsing and planning failures. The
+  Flask-SocketIO tests register the production handlers and exercise them with
+  injected services. Node tests exercise browser state with simulated events.
+- The injected-service demo serves the actual frontend with scripted proposals
+  and a canned voice transcript. HTTP and Socket.IO handshake smoke checks were
+  completed. Manual browser acceptance and live behavior with Ollama, Whisper,
+  Sentence-BERT, and Coqui TTS remain unverified.
 
 ### Basic Comprehensive Test
 

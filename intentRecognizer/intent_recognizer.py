@@ -8,7 +8,6 @@ import os
 import sys
 import json
 import random
-import torch
 from typing import Dict, Optional, List
 from dataclasses import dataclass
 
@@ -16,6 +15,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from utils.logger import ConditionalLogger
 from utils.statistics import StatisticsHelper
 from utils.text_processor import TextProcessor
+from .action_planning import (
+    ACTION_CLARIFICATION,
+    ACTION_PENDING,
+    ActionProposal,
+    PlanningContext,
+    needs_action_response,
+    planning_failure_message,
+)
 
 HIGH_CONFIDENCE_THRESHOLD = 0.8               # "high" confidence level classification
 MEDIUM_CONFIDENCE_THRESHOLD = 0.6             # "medium" confidence level classification
@@ -37,6 +44,8 @@ class RecognitionResult:
     layer_used: str
     response: str = ""
     score_breakdown: Dict = None
+    action_proposal: ActionProposal | None = None
+    action_error: str | None = None
 
 
 class IntentRecognizerUtils:
@@ -117,11 +126,6 @@ class IntentRecognizerUtils:
             logger.error(f"Error parsing response templates: {e}")
             return {}
 
-from .algorithmic import AlgorithmicRecognizer
-from .semantic import SemanticRecognizer
-from .llm import LLMRecognizer
-
-
 class IntentRecognizer:
     """
     Configurable Intent Recognition Pipeline
@@ -191,6 +195,8 @@ class IntentRecognizer:
     def _initialize_layers(self, semantic_model: str, llm_model: str):
         """Initialize all enabled layers"""
         if self.enable_algorithmic:
+            from .algorithmic import AlgorithmicRecognizer
+
             self.algorithmic_recognizer = AlgorithmicRecognizer(
                 patterns_file=self.patterns_file,
                 enable_logging=self.enable_logging,
@@ -201,8 +207,14 @@ class IntentRecognizer:
             self.logger.info(" Algorithmic layer initialized")
 
         if self.enable_semantic:
-            device = self.device if self.device != "auto" else "cuda" if torch.cuda.is_available() else "cpu"
             try:
+                from .semantic import SemanticRecognizer
+
+                device = self.device
+                if device == "auto":
+                    import torch
+
+                    device = "cuda" if torch.cuda.is_available() else "cpu"
                 self.semantic_recognizer = SemanticRecognizer(
                     patterns_file=self.patterns_file,
                     model_name=semantic_model,
@@ -221,6 +233,8 @@ class IntentRecognizer:
 
         if self.enable_llm:
             try:
+                from .llm import LLMRecognizer
+
                 self.llm_recognizer = LLMRecognizer(
                     model=llm_model,
                     enable_logging=self.enable_logging,
@@ -234,7 +248,10 @@ class IntentRecognizer:
                 self.logger.error(f" LLM layer initialization failed: {e}")
                 raise
 
-    def recognize_intent(self, query: str, conversation_history: Optional[List[Dict]] = None) -> RecognitionResult:
+    def recognize_intent(
+        self, query: str, conversation_history: Optional[List[Dict]] = None, *,
+        planning_context: PlanningContext | None = None,
+    ) -> RecognitionResult:
         """
         Main recognition method - routes through enabled layers
 
@@ -242,13 +259,18 @@ class IntentRecognizer:
         1. Try first enabled layer
         2. If confidence below threshold, try next enabled layer
         3. Return best result with generated response
+
+        A planning context opts in to proposals without executing them.
         """
         if not query or not isinstance(query, str):
             raise ValueError("Query must be a non-empty string")
+        if self.test_mode:
+            planning_context = None
 
         self.stats['total_queries'] += 1
         self.logger.info("-" * 60)
-        self.logger.info(f"Processing: '{query}'")
+        if planning_context is None:
+            self.logger.info(f"Processing: '{query}'")
         self.logger.info("-" * 60)
 
         recognized_intent = None
@@ -256,7 +278,7 @@ class IntentRecognizer:
 
         if self.enable_algorithmic:
             result, algo_result = self._try_layer('algorithmic', self.algorithmic_recognizer, query,
-                                    self.algorithmic_threshold, conversation_history)
+                                    self.algorithmic_threshold, conversation_history, planning_context)
             if result:
                 return result
             if algo_result and algo_result.intent != "unknown":
@@ -265,7 +287,7 @@ class IntentRecognizer:
 
         if self.enable_semantic:
             result, semantic_result = self._try_layer('semantic', self.semantic_recognizer, query,
-                                    self.semantic_threshold, conversation_history)
+                                    self.semantic_threshold, conversation_history, planning_context)
             if result:
                 return result
             if semantic_result and semantic_result.intent != "unknown":
@@ -273,7 +295,9 @@ class IntentRecognizer:
                 recognized_confidence = semantic_result.confidence
 
         if self.enable_llm:
-            result = self._try_llm_layer(query, conversation_history, recognized_intent, recognized_confidence)
+            result = self._try_llm_layer(
+                query, conversation_history, recognized_intent, recognized_confidence, planning_context
+            )
             if result:
                 return result
 
@@ -288,7 +312,8 @@ class IntentRecognizer:
             )
 
     def _try_layer(self, layer_name: str, recognizer, query: str, threshold: float,
-                   conversation_history: Optional[List[Dict]] = None) -> tuple[Optional[RecognitionResult], any]:
+                   conversation_history: Optional[List[Dict]] = None,
+                   planning_context: PlanningContext | None = None) -> tuple[Optional[RecognitionResult], any]:
         """Generic layer trying logic for algorithmic and semantic layers"""
         result = recognizer.recognize(query)
 
@@ -301,19 +326,25 @@ class IntentRecognizer:
         self._log_layer_acceptance(layer_name, result)
         final_result = self._create_result(query, result, layer=layer_name,
                                   conversation_history=conversation_history,
-                                  original_confidence=result.confidence)
+                                  original_confidence=result.confidence,
+                                  planning_context=planning_context)
         return final_result, result
 
     def _try_llm_layer(self, query: str, conversation_history: Optional[List[Dict]] = None,
-                      recognized_intent: Optional[str] = None, recognized_confidence: Optional[float] = None) -> RecognitionResult:
+                      recognized_intent: Optional[str] = None, recognized_confidence: Optional[float] = None,
+                      planning_context: PlanningContext | None = None) -> RecognitionResult:
         """Try LLM fallback layer"""
         llm_result = self.llm_recognizer.recognize(
             query, self.patterns, conversation_history,
             recognized_intent, recognized_confidence,
-            classifier=True  # LLM acts as classifier
+            classifier=True,
+            planning_context=planning_context,
         )
         self._log_layer_acceptance('llm', llm_result)
-        return self._create_result(query, llm_result, layer='llm', conversation_history=conversation_history)
+        return self._create_result(
+            query, llm_result, layer='llm', conversation_history=conversation_history,
+            planning_context=planning_context,
+        )
 
     def _should_use_llm_for_response(self, query: str, intent: str) -> tuple[bool, Optional[str]]:
         """Decide whether to use LLM or Template for response generation.
@@ -359,13 +390,21 @@ class IntentRecognizer:
 
     def _create_result(self, query: str, result, layer: str,
                        conversation_history: Optional[List[Dict]] = None,
-                       original_confidence: float = None) -> RecognitionResult:
+                       original_confidence: float = None,
+                       planning_context: PlanningContext | None = None) -> RecognitionResult:
         """Create unified RecognitionResult from any layer with LLM for response generation"""
         original_conf = original_confidence if original_confidence is not None else result.confidence
         response = getattr(result, 'response', '')
+        action_proposal = None
+        action_error = None
 
         if self.test_mode:
             response = ""
+
+        elif planning_context is not None:
+            response, action_proposal, action_error = self._create_planning_response(
+                query, result, layer, conversation_history, original_conf, planning_context
+            )
 
         elif layer == 'llm':
             response = response
@@ -411,8 +450,37 @@ class IntentRecognizer:
             processing_method=getattr(result, 'processing_method', layer),
             layer_used=layer,
             response=response,
-            score_breakdown=getattr(result, 'score_breakdown', {})
+            score_breakdown=getattr(result, 'score_breakdown', {}),
+            action_proposal=action_proposal,
+            action_error=action_error,
         )
+
+    def _create_planning_response(
+        self, query, result, layer, history, original_conf, context: PlanningContext
+    ) -> tuple[str, ActionProposal | None, str | None]:
+        actionable = needs_action_response(query, result.intent)
+        _, template = self._should_use_llm_for_response(query, result.intent)
+        if template and not actionable and layer != "llm":
+            return template, None, None
+        if not self.enable_llm:
+            return ACTION_CLARIFICATION if actionable else self._generate_simple_response(result.intent), None, None
+
+        if layer != "llm":
+            try:
+                result = self.llm_recognizer.recognize(
+                    query, self.patterns, history, result.intent, original_conf, planning_context=context
+                )
+            except Exception:
+                return planning_failure_message("model_failure"), None, "model_failure"
+        if result.action_error:
+            return planning_failure_message(result.action_error), None, result.action_error
+        if result.action_proposal is not None:
+            return ACTION_PENDING, result.action_proposal, None
+        if result.intent == "menu_inquiry":
+            return "I can show the pizza menu or check a price for a specific pizza and size.", None, None
+        if actionable:
+            return ACTION_CLARIFICATION, None, None
+        return template or self._generate_simple_response(result.intent), None, None
 
     def _generate_simple_response(self, intent: str) -> str:
         """Generate simple response for non-LLM layers from pattern file"""

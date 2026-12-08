@@ -6,7 +6,9 @@
     <title>Voice Assistant</title>
       <link rel="icon" type="image/x-icon" href="/static/assets/favicon.ico">
     <link rel="stylesheet" href="/static/styles.css" />
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.js"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"
+      integrity="sha384-2huaZvOR9iDzHqslqwpR87isEmrfxqyWOF7hr7BY6KG0+hVKLoEXMPUJw3ynWuhO"
+      crossorigin="anonymous"></script>
   </head>
   <body>
     <button class="mode-toggle" id="modeToggle" title="Switch to text mode">
@@ -19,6 +21,19 @@
         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
       </svg>
     </button>
+
+    <details id="cartPanel" class="cart-panel" hidden>
+      <summary>Cart <span id="cartSubtotal">$0.00</span></summary>
+      <div class="cart-body">
+        <ul id="cartItems" class="cart-items"></ul>
+        <p id="checkoutStatus" role="status"></p>
+        <div id="checkoutControls" class="checkout-controls" hidden>
+          <button type="button" id="confirmCheckout" disabled>Confirm local order</button>
+          <button type="button" id="cancelCheckout" disabled>Cancel review</button>
+        </div>
+        <p id="orderReceipt" class="order-receipt" role="status" hidden></p>
+      </div>
+    </details>
 
     <div class="voice-container" id="voiceContainer">
       <div class="voice-interface">

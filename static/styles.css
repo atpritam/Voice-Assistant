@@ -246,6 +246,79 @@ body {
   display: none;
 }
 
+.cart-panel {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 20;
+  width: min(340px, calc(100vw - 32px));
+  background: #181818;
+  border: 1px solid #484848;
+  border-radius: 14px;
+  box-shadow: 0 8px 24px #0006;
+}
+
+.cart-panel summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+#cartSubtotal {
+  float: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cart-body {
+  padding: 0 16px 14px;
+  max-height: 45vh;
+  overflow-y: auto;
+  font-size: 14px;
+}
+
+.cart-items {
+  list-style: none;
+  line-height: 1.5;
+}
+
+.cart-items li {
+  padding: 6px 0;
+  border-top: 1px solid #333;
+}
+
+.cart-body p:not(:empty) {
+  margin-top: 9px;
+}
+
+.checkout-controls:not([hidden]) {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.checkout-controls button {
+  background: #272727;
+  border: 1px solid #626262;
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: white;
+  cursor: pointer;
+}
+
+.checkout-controls button:first-child {
+  background: #295c49;
+}
+
+.checkout-controls button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.order-receipt {
+  overflow-wrap: anywhere;
+}
+
 .chat-messages {
   flex: 1;
   overflow-y: auto;
