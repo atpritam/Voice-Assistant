@@ -1,12 +1,12 @@
 # Voice Response System with Multi-Layer Intent Recognition Pipeline
 
-A **hybrid intent recognition system** combining classical NLP pattern matching, neural semantic embeddings, and large language models for robust conversational AI. Features intelligent RAG,  and a novel three-layer architecture that balances speed, accuracy, and cost-efficiency.
+A **voice assistant for customer service** built on a hybrid intent recognition pipeline that combines classical NLP pattern matching, neural semantic embeddings, and large language models. It uses selective RAG and a three-layer architecture that balances speed, accuracy, and cost, and includes an optional action engine for placing local orders by voice or text.
 
 **Use Case**: Domain-agnostic customer service with voice interaction
 
 **Current Domain**: Pizza Restaurant
 
-**Research Focus**: Hybrid NLP approach combining rule-based, embedding-based, and generative techniques with intelligent context management
+**Approach**: Rule-based, embedding-based, and generative techniques working together, with intent-driven context management
 
 ## Table of Contents
 
@@ -22,6 +22,7 @@ A **hybrid intent recognition system** combining classical NLP pattern matching,
 - [Performance Benchmarks](#performance-benchmarks)
 - [Key Technical Features](#key-technical-features)
 - [Development](#development)
+- [Authors](#authors)
 
 ## Key Features
 
@@ -72,7 +73,7 @@ A **hybrid intent recognition system** combining classical NLP pattern matching,
 **Code Quality**
 - Type hints and dataclasses for type safety
 - Modular architecture with clear separation of concerns
-- Comprehensive test suite: 76 unit tests + integration tests
+- Unit and integration test suites, including tests for the action engine
 
 ### Domain-Agnostic Design
 
@@ -165,7 +166,7 @@ The project runs on Windows, but some dependencies (e.g., audio processing) may 
 
 2. **Clone Repository**:
      ```bash
-     git clone https://github.com/your-repo/Voice-Assistant.git
+     git clone https://github.com/atpritam/Voice-Assistant.git
      cd Voice-Assistant
      ```
 
@@ -188,7 +189,7 @@ The project runs on Windows, but some dependencies (e.g., audio processing) may 
      - Pull model: `ollama pull llama3.2:3b-instruct-q4_K_M`.
 
 6. **Run the System**:
-     Access at http://127.0.0.1:5000.
+     Create the `.env` file as described in step 3 above, then run `python app.py` and open http://127.0.0.1:5000.
 
 **Notes**: For full Linux compatibility, enable WSL 2 via `wsl --install` in PowerShell, install Ubuntu, and follow Linux steps. 
 
@@ -317,7 +318,7 @@ ALGORITHMIC_THRESHOLD = 0.65
 SEMANTIC_THRESHOLD = 0.5
 
 # Model selection
-SEMANTIC_MODEL = "all-MiniLM-L6-v2" # Options: all-mpnet-base-v2
+SEMANTIC_MODEL = "all-mpnet-base-v2" # Options: "all-MiniLM-L6-v2"
 LLM_MODEL = "llama3.2:3b-instruct-q4_K_M" # Options: "gpt-oss:120b-cloud", "gemma3:4b-it-qat"
 ```
 
@@ -544,7 +545,7 @@ python -m test.runtest "where is my pizza?" --exp delivery
 
 ### Unit Tests
 
-Runs pytest-based checks for the algorithmic recognizer Similarity scoring and text processing. (76 tests)
+Runs the pytest-based unit tests in `test/unit/`, covering similarity scoring, text processing, and the action engine.
 
 ```bash
 python -m test.runtest -unit 
@@ -568,7 +569,7 @@ Comprehensive testing with 600 queries including 125 edge cases:
 | Semantic Only | 86.17% | 13.7ms | 72.8 |
 | LLM Only | 87.17% | 278.9ms | 3.6 |
 
-**Note**: Due to the inherent non-deterministic nature of large language models, full pipeline accuracy scores exhibit variance across repeated evaluations, ranging from 97.17% to 97.50% (±0.33 percentage points). This variability is attributable to the stochastic sampling mechanisms employed in the LLM inference layer and represents expected behavior in hybrid architectures incorporating generative components.
+**Note**: LLM output is not fully deterministic, so full pipeline accuracy varies slightly between runs, from 97.17% to 97.50%.
 
 ### Layer Distribution (Full Pipeline)
 
@@ -695,7 +696,7 @@ The system is designed for easy adaptation to new domains:
 
 ## License
 
-This project is part of a Bachelor's Thesis. All rights reserved.
+Copyright (c) 2025-2026 Pritam Chakraborty and Prakash Chakraborty. All rights reserved.
 
 ## Acknowledgments
 
@@ -704,9 +705,7 @@ This project is part of a Bachelor's Thesis. All rights reserved.
 - Sentence Transformers for semantic embeddings
 - Ollama for LLM inference
 
-## Contact
+## Authors
 
-**Author**: Pritam Chakraborty  
-**Supervisor**: Dr. Eng. Jarosław Kozik  
-**Institution**: AGH University of Science and Technology, Krakow, Poland  
-**Year**: 2026
+- **Pritam Chakraborty** ([@atpritam](https://github.com/atpritam)): intent recognition pipeline, ASR and TTS integration, web interface, and test suites
+- **Prakash Chakraborty** ([@pchak00](https://github.com/pchak00)): AI Action Engine, including the catalog and cart tools, structured LLM action proposals, local checkout, and order persistence
